@@ -107,7 +107,17 @@ CHROME_ARGS = [
     "--aggressive-cache-discard",
     "--blink-settings=imagesEnabled=false",
     "--force-device-scale-factor=1",
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-software-rasterizer",
+    "--window-size=1000,700",
 ]
+
+# UA mặc định của Playwright có chữ "HeadlessChrome" -> Turnstile rất hay bắt bẻ.
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
 
 BLOCK_RESOURCE_TYPES = {"image", "media", "font", "imageset"}
 BLOCK_HOST_TOKENS = (
@@ -207,6 +217,7 @@ class SiteClient:
                 locale="en-US",
                 device_scale_factor=1,
                 java_script_enabled=True,
+                user_agent=CHROME_UA,
             )
 
             block_types = (
@@ -218,6 +229,11 @@ class SiteClient:
             def _route(route):
                 try:
                     url = route.request.url.lower()
+                    # Challenge của Cloudflare phải được tải đủ (kể cả ảnh/iframe),
+                    # chặn bớt là widget Turnstile không bao giờ giải xong.
+                    if "challenges.cloudflare.com" in url or "turnstile" in url:
+                        route.continue_()
+                        return
                     if route.request.resource_type in block_types or any(
                         token in url for token in BLOCK_HOST_TOKENS
                     ):
@@ -356,10 +372,21 @@ class SiteClient:
             }""",
             sitekey,
         )
-        deadline = time.time() + 45
+        timeout = float(os.environ.get("BOT_TURNSTILE_TIMEOUT", "90") or 90)
+        deadline = time.time() + timeout
+        last_click = 0.0
         while time.time() < deadline:
             self._check_stop()
             self.page.wait_for_timeout(500)
+            # Cứ ~8s thử click vào widget (checkbox) một lần cho chắc.
+            if time.time() - last_click > 8:
+                last_click = time.time()
+                try:
+                    self.page.locator("#ts-widget").click(
+                        position={"x": 30, "y": 45}, timeout=1500
+                    )
+                except Exception:
+                    pass
             state = self.page.evaluate(
                 "() => ({token: window.__tsToken, error: window.__tsError})"
             )

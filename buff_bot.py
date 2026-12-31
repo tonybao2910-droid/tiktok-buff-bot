@@ -177,6 +177,19 @@ def is_admin(uid):
     return (not admins) or (uid in admins)
 
 
+def friendly_err(exc):
+    """Đổi lỗi kỹ thuật thành câu dễ hiểu cho người dùng."""
+    t = str(exc)
+    low = t.lower()
+    if "connection closed" in low or "target closed" in low or "has been closed" in low:
+        return "Trình duyệt bị ngắt giữa chừng (máy chủ thiếu RAM) — thử lại giúp nhé"
+    if "turnstile" in low or "cloudflare" in low:
+        return "Cloudflare không xác minh kịp — thử lại sau ít phút"
+    if "timeout" in low:
+        return "Máy chủ phản hồi chậm (timeout) — thử lại sau"
+    return t
+
+
 # ---------------------------------------------------------------- job
 def do_buff(chat_id, service, target, status_msg_id):
     global _busy, _stop_event
@@ -188,35 +201,41 @@ def do_buff(chat_id, service, target, status_msg_id):
              "⏳ Đang buff <b>%s</b> cho %s..." % (label, display))
         result = None
         last_err = None
+        max_try = max(1, int(os.environ.get("BOT_ATTEMPTS", "2") or 2))
         for site_name in FLOW_ORDER:
             url = SITES[site_name].get(service)
             if not url:
                 continue
-            client = None
-            try:
-                edit(chat_id, status_msg_id,
-                     "⏳ Đang buff <b>%s</b> cho %s... (%s)"
-                     % (label, display, site_name))
-                client = SiteClient(_stop_event, url)
-                result = client.process_once(service, target)
-            except StopRequested:
-                edit(chat_id, status_msg_id, "⛔ Đã huỷ.")
-                return
-            except Exception as exc:
-                last_err = exc
-                log("Lỗi flow %s: %s" % (site_name, exc))
-                result = None
-            finally:
-                if client is not None:
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
+            for attempt in range(1, max_try + 1):
+                client = None
+                try:
+                    tail = "" if attempt == 1 else " · thử lại %d/%d" % (attempt, max_try)
+                    edit(chat_id, status_msg_id,
+                         "⏳ Đang buff <b>%s</b> cho %s... (%s%s)"
+                         % (label, display, site_name, tail))
+                    client = SiteClient(_stop_event, url)
+                    result = client.process_once(service, target)
+                except StopRequested:
+                    edit(chat_id, status_msg_id, "⛔ Đã huỷ.")
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    log("Lỗi flow %s (lần %d): %s" % (site_name, attempt, exc))
+                    result = None
+                finally:
+                    if client is not None:
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                if result is not None:
+                    # Có kết quả (thành công / bị giới hạn / từ chối) -> không thử lại
+                    break
             if result and result.get("kind") == "success":
                 break
 
         if result is None:
-            msg = "❌ Lỗi khi buff %s cho %s: %s" % (label, display, last_err)
+            msg = "❌ Lỗi khi buff %s cho %s: %s" % (label, display, friendly_err(last_err))
             edit(chat_id, status_msg_id, msg)
             return
 

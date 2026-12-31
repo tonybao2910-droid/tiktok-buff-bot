@@ -33,16 +33,25 @@ jobs:
 
       - name: Install deps
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
           pip install requests playwright
           playwright install --with-deps chromium
 
       - name: Run bot (tu thoat sau ~330 phut)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          BOT_HEADLESS: "1"
+          # Chrome chay o che do CO CUA SO tren man hinh ao Xvfb -> Turnstile de qua hon
+          BOT_HEADLESS: "0"
+          BOT_TURNSTILE_TIMEOUT: "120"
+          BOT_ATTEMPTS: "2"
         timeout-minutes: 335
         continue-on-error: true
-        run: timeout 330m python "$BOT_DIR/buff_bot.py" || true
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
+          sleep 2
+          export DISPLAY=:99
+          timeout 330m python "$BOT_DIR/buff_bot.py" 2>&1 | tee bot.log || true
 
       - name: Save state
         if: always()
@@ -50,3 +59,11 @@ jobs:
         with:
           path: ${{ env.BOT_DIR }}/state.json
           key: buffbot-state-${{ github.run_id }}
+
+      - name: Upload log (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-log-${{ github.run_id }}
+          path: bot.log
+          retention-days: 3
