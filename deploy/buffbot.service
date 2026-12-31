@@ -1,0 +1,20 @@
+[Unit]
+Description=Bot Telegram buff TikTok
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bot
+WorkingDirectory=/opt/tiktok_buff_bot
+Environment=BOT_HEADLESS=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/tiktok_buff_bot/.venv/bin/python /opt/tiktok_buff_bot/buff_bot.py
+Restart=always
+RestartSec=15
+# Nếu bot ngưng vì hết lượt, nó vẫn sống (chờ /nap), không bị restart loop.
+MemoryMax=1500M
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target
