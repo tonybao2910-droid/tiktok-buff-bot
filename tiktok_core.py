@@ -368,27 +368,52 @@ class SiteClient:
         except Exception:
             pass
 
+    def _ts_frames(self):
+        """Widget Turnstile nằm trong iframe ở shadow DOM kín → CSS locator
+        `iframe[src*=challenges]` KHÔNG thấy được, phải lấy qua page.frames."""
+        return [
+            f for f in self.page.frames
+            if "challenges.cloudflare.com" in (f.url or "")
+        ]
+
     def _click_ts(self):
         """Bấm vào checkbox của widget Turnstile (nếu có) như người thật."""
-        # Cách 1: bấm trực tiếp vào phần tử bên trong iframe của Cloudflare
-        try:
-            for fr in self.page.locator('iframe[src*="challenges.cloudflare.com"]').all():
-                bb = fr.bounding_box()
-                if not bb or bb["width"] < 20:
-                    continue
-                inner = fr.content_frame
-                if inner is None:
-                    continue
-                for sel in ("input[type=checkbox]", "label", "body"):
-                    try:
-                        loc = inner.locator(sel).first
-                        if loc.count():
-                            loc.click(timeout=2500)
-                            return
-                    except Exception:
+        # Cách 1: bấm trực tiếp vào phần tử bên trong frame của Cloudflare
+        for fr in self._ts_frames():
+            for sel in ("input[type=checkbox]", "label", "body"):
+                try:
+                    loc = fr.locator(sel).first
+                    if loc.count() == 0:
                         continue
-        except Exception as exc:
-            self._dbg(f"click trong iframe lỗi: {exc}")
+                    bb = loc.bounding_box()
+                    if bb:
+                        self.page.mouse.move(bb["x"] - 60, bb["y"] + 40)
+                        self.page.mouse.move(
+                            bb["x"] + bb["width"] / 2,
+                            bb["y"] + bb["height"] / 2,
+                            steps=10,
+                        )
+                    loc.click(timeout=2500)
+                    self._dbg(f"đã click Turnstile trong frame ({sel})")
+                    return
+                except Exception as exc:
+                    self._dbg(f"click frame {sel} lỗi: {exc}")
+            # Cách 1b: bấm bằng JS trong frame (khi iframe bị che)
+            try:
+                done = fr.evaluate(
+                    """() => {
+                        const cb = document.querySelector('input[type=checkbox]');
+                        if (cb) { cb.click(); return 'checkbox'; }
+                        const l = document.querySelector('label') || document.body;
+                        if (l) { l.click(); return 'label'; }
+                        return null;
+                    }"""
+                )
+                if done:
+                    self._dbg(f"đã click Turnstile bằng JS ({done})")
+                    return
+            except Exception as exc:
+                self._dbg(f"click JS trong frame lỗi: {exc}")
         # Cách 2: bấm theo toạ độ
         try:
             frames = self.page.locator("#ts-widget iframe")
@@ -454,18 +479,21 @@ class SiteClient:
                 state = self.page.evaluate(
                     """() => ({token: window.__tsToken || null,
                               error: window.__tsError || null,
-                              frames: document.querySelectorAll('#ts-widget iframe').length})"""
+                              frames: document.querySelectorAll('iframe').length})"""
                 )
                 if state["token"]:
                     return state["token"]
-                if state["frames"]:
+                if self._ts_frames():
                     saw_frame = True
                 if state["error"]:
                     last_err = f"Cloudflare báo lỗi: {state['error']}"
                     self._dbg(f"turnstile error={state['error']} lần {attempt}")
+                    self.page.evaluate("() => { window.__tsError = null; }")
                     if state["error"] == "timeout":
                         last_err = "Hết thời gian chờ xác minh Cloudflare Turnstile"
-                    break
+                        break
+                    # Lỗi 600010 / lỗi cấu hình: widget vẫn có thể hiện checkbox
+                    # → không bỏ cuộc, cứ tiếp tục bấm cho tới hết deadline.
                 if time.time() - last_click > 6:
                     last_click = time.time()
                     self._click_ts()
