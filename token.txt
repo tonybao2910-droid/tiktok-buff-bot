@@ -1,0 +1,3 @@
+# KHÔNG dán token thật vào đây nếu repo là PUBLIC.
+# Trên GitHub Actions: dùng Secret BOT_TOKEN (env BOT_TOKEN được ưu tiên hơn file này).
+# Nếu chạy trên máy riêng: dán token vào dòng dưới (dạng 1234567890:AAE...)
