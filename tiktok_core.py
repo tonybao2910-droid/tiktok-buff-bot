@@ -370,6 +370,26 @@ class SiteClient:
 
     def _click_ts(self):
         """Bấm vào checkbox của widget Turnstile (nếu có) như người thật."""
+        # Cách 1: bấm trực tiếp vào phần tử bên trong iframe của Cloudflare
+        try:
+            for fr in self.page.locator('iframe[src*="challenges.cloudflare.com"]').all():
+                bb = fr.bounding_box()
+                if not bb or bb["width"] < 20:
+                    continue
+                inner = fr.content_frame
+                if inner is None:
+                    continue
+                for sel in ("input[type=checkbox]", "label", "body"):
+                    try:
+                        loc = inner.locator(sel).first
+                        if loc.count():
+                            loc.click(timeout=2500)
+                            return
+                    except Exception:
+                        continue
+        except Exception as exc:
+            self._dbg(f"click trong iframe lỗi: {exc}")
+        # Cách 2: bấm theo toạ độ
         try:
             frames = self.page.locator("#ts-widget iframe")
             if frames.count():
@@ -377,7 +397,6 @@ class SiteClient:
                 if box and box["width"] > 5:
                     x = box["x"] + min(28, box["width"] / 2)
                     y = box["y"] + box["height"] / 2
-                    # di chuột từ từ tới mục tiêu cho giống người thật
                     self.page.mouse.move(box["x"] + 2, box["y"] + 2)
                     self.page.mouse.move(x, y, steps=8)
                     self.page.mouse.click(x, y)
@@ -388,9 +407,9 @@ class SiteClient:
         except Exception as exc:
             self._dbg(f"click widget lỗi: {exc}")
 
-    def _render_ts_widget(self, sitekey):
+    def _render_ts_widget(self, sitekey, action="api"):
         self.page.evaluate(
-            """(sitekey) => {
+            """([sitekey, action]) => {
                 const old = document.querySelector('#ts-widget');
                 if (old) old.remove();
                 document.body.insertAdjacentHTML(
@@ -399,9 +418,8 @@ class SiteClient:
                 );
                 window.__tsToken = null;
                 window.__tsError = null;
-                window.__tsWidget = window.turnstile.render('#ts-widget', {
+                const cfg = {
                     sitekey: sitekey,
-                    action: 'api',
                     appearance: 'always',
                     retry: 'never',
                     'refresh-expired': 'never',
@@ -409,9 +427,11 @@ class SiteClient:
                     'error-callback': (e) => { window.__tsError = String(e); },
                     'timeout-callback': () => { window.__tsError = 'timeout'; },
                     'expired-callback': () => { window.__tsToken = null; }
-                });
+                };
+                if (action) cfg.action = action;
+                window.__tsWidget = window.turnstile.render('#ts-widget', cfg);
             }""",
-            sitekey,
+            [sitekey, action],
         )
 
     def _solve_turnstile(self, sitekey):
@@ -422,7 +442,9 @@ class SiteClient:
         last_err = ""
         for attempt in range(1, tries + 1):
             self._check_stop()
-            self._render_ts_widget(sitekey)
+            # lần 1: action='api' (đúng như script gốc); lần sau thử không action
+            act = "api" if attempt == 1 else ("" if attempt == 2 else None)
+            self._render_ts_widget(sitekey, act if act is not None else "api")
             deadline = time.time() + per_try
             last_click = 0.0
             saw_frame = False
