@@ -43,8 +43,10 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           # Chrome chay o che do CO CUA SO tren man hinh ao Xvfb -> Turnstile de qua hon
           BOT_HEADLESS: "0"
-          BOT_TURNSTILE_TIMEOUT: "120"
+          BOT_TURNSTILE_TIMEOUT: "150"
+          BOT_TURNSTILE_RETRIES: "3"
           BOT_ATTEMPTS: "2"
+          BOT_DEBUG: "1"
         timeout-minutes: 335
         continue-on-error: true
         run: |
@@ -65,5 +67,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bot-log-${{ github.run_id }}
-          path: bot.log
+          path: |
+            bot.log
+            turnstile_fail_*.png
           retention-days: 3

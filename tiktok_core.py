@@ -99,17 +99,14 @@ CHROME_ARGS = [
     "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling",
     "--disable-dev-shm-usage",
-    "--disable-gpu",
     "--renderer-process-limit=1",
-    "--js-flags=--max-old-space-size=128",
+    "--js-flags=--max-old-space-size=512",
     "--disk-cache-size=1",
     "--media-cache-size=1",
     "--aggressive-cache-discard",
-    "--blink-settings=imagesEnabled=false",
     "--force-device-scale-factor=1",
     "--no-sandbox",
     "--disable-setuid-sandbox",
-    "--disable-software-rasterizer",
     "--window-size=1000,700",
 ]
 
@@ -248,6 +245,15 @@ class SiteClient:
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
             self.page = self.context.new_page()
+            if os.environ.get("BOT_DEBUG", "0") == "1":
+                self.page.on(
+                    "console",
+                    lambda m: self._dbg(f"console[{m.type}] {str(m.text)[:200]}"),
+                )
+                self.page.on(
+                    "requestfailed",
+                    lambda r: self._dbg(f"reqfail {r.url[:120]} {r.failure}"),
+                )
             self.page.goto(self.base_url, wait_until="domcontentloaded", timeout=60000)
             self.page.wait_for_timeout(800)
 
@@ -350,8 +356,39 @@ class SiteClient:
             raise RuntimeError("Máy chủ không trả sitekey kiểm tra người dùng")
         return data["token"], data["hc"]
 
-    def _solve_turnstile(self, sitekey):
-        self._check_stop()
+    def _dbg(self, msg):
+        if os.environ.get("BOT_DEBUG", "0") == "1":
+            print(f"[core] {msg}", file=sys.stderr, flush=True)
+
+    def _ts_screenshot(self, tag):
+        try:
+            name = f"turnstile_fail_{int(time.time())}_{tag}.png"
+            self.page.screenshot(path=name)
+            self._dbg(f"đã lưu ảnh chụp widget: {name}")
+        except Exception:
+            pass
+
+    def _click_ts(self):
+        """Bấm vào checkbox của widget Turnstile (nếu có) như người thật."""
+        try:
+            frames = self.page.locator("#ts-widget iframe")
+            if frames.count():
+                box = frames.first.bounding_box()
+                if box and box["width"] > 5:
+                    x = box["x"] + min(28, box["width"] / 2)
+                    y = box["y"] + box["height"] / 2
+                    # di chuột từ từ tới mục tiêu cho giống người thật
+                    self.page.mouse.move(box["x"] + 2, box["y"] + 2)
+                    self.page.mouse.move(x, y, steps=8)
+                    self.page.mouse.click(x, y)
+                    return
+            self.page.locator("#ts-widget").click(
+                position={"x": 30, "y": 45}, timeout=1500
+            )
+        except Exception as exc:
+            self._dbg(f"click widget lỗi: {exc}")
+
+    def _render_ts_widget(self, sitekey):
         self.page.evaluate(
             """(sitekey) => {
                 const old = document.querySelector('#ts-widget');
@@ -365,36 +402,63 @@ class SiteClient:
                 window.__tsWidget = window.turnstile.render('#ts-widget', {
                     sitekey: sitekey,
                     action: 'api',
+                    appearance: 'always',
+                    retry: 'never',
+                    'refresh-expired': 'never',
                     callback: (t) => { window.__tsToken = t; },
                     'error-callback': (e) => { window.__tsError = String(e); },
+                    'timeout-callback': () => { window.__tsError = 'timeout'; },
                     'expired-callback': () => { window.__tsToken = null; }
                 });
             }""",
             sitekey,
         )
+
+    def _solve_turnstile(self, sitekey):
+        self._check_stop()
         timeout = float(os.environ.get("BOT_TURNSTILE_TIMEOUT", "90") or 90)
-        deadline = time.time() + timeout
-        last_click = 0.0
-        while time.time() < deadline:
+        tries = max(1, int(os.environ.get("BOT_TURNSTILE_RETRIES", "3") or 3))
+        per_try = max(25.0, timeout / tries)
+        last_err = ""
+        for attempt in range(1, tries + 1):
             self._check_stop()
-            self.page.wait_for_timeout(500)
-            # Cứ ~8s thử click vào widget (checkbox) một lần cho chắc.
-            if time.time() - last_click > 8:
-                last_click = time.time()
-                try:
-                    self.page.locator("#ts-widget").click(
-                        position={"x": 30, "y": 45}, timeout=1500
-                    )
-                except Exception:
-                    pass
-            state = self.page.evaluate(
-                "() => ({token: window.__tsToken, error: window.__tsError})"
-            )
-            if state["token"]:
-                return state["token"]
-            if state["error"]:
-                raise RuntimeError(f"Kiểm tra Cloudflare thất bại: {state['error']}")
-        raise RuntimeError("Hết thời gian chờ xác minh Cloudflare Turnstile")
+            self._render_ts_widget(sitekey)
+            deadline = time.time() + per_try
+            last_click = 0.0
+            saw_frame = False
+            while time.time() < deadline:
+                self._check_stop()
+                self.page.wait_for_timeout(400)
+                state = self.page.evaluate(
+                    """() => ({token: window.__tsToken || null,
+                              error: window.__tsError || null,
+                              frames: document.querySelectorAll('#ts-widget iframe').length})"""
+                )
+                if state["token"]:
+                    return state["token"]
+                if state["frames"]:
+                    saw_frame = True
+                if state["error"]:
+                    last_err = f"Cloudflare báo lỗi: {state['error']}"
+                    self._dbg(f"turnstile error={state['error']} lần {attempt}")
+                    if state["error"] == "timeout":
+                        last_err = "Hết thời gian chờ xác minh Cloudflare Turnstile"
+                    break
+                if time.time() - last_click > 6:
+                    last_click = time.time()
+                    self._click_ts()
+            else:
+                last_err = "Hết thời gian chờ xác minh Cloudflare Turnstile"
+                if not saw_frame:
+                    last_err += (" (widget không tải được — kiểm tra mạng tới "
+                                 "challenges.cloudflare.com)")
+                self._dbg(f"turnstile timeout lần {attempt} saw_frame={saw_frame}")
+            if attempt < tries:
+                self._ts_screenshot(attempt)
+                self.page.wait_for_timeout(1500)
+        if not last_err:
+            last_err = "Hết thời gian chờ xác minh Cloudflare Turnstile"
+        raise RuntimeError(last_err)
 
     def _api(self, path, body, progress=None):
         progress = progress or (lambda _msg: None)
@@ -455,6 +519,20 @@ class SiteClient:
                 return f"HTTP {status}: {msg}"
         return f"HTTP {status}: {raw or 'không có phản hồi'}"
 
+    def _api_hard(self, path, payload, progress=None):
+        """Gọi _api, tự làm lại nếu máy chủ bảo mã xác thực không hợp lệ."""
+        status, data, raw = self._api(path, payload, progress=progress)
+        for _ in range(2):
+            blob = (str(data) + str(raw)).lower()
+            bad_human = status != 200 and any(
+                k in blob for k in ("captcha", "human", "turnstile", "verify")
+            )
+            if not bad_human:
+                break
+            self._dbg(f"mã xác thực bị từ chối ({status}) -> xin mã mới")
+            status, data, raw = self._api(path, payload, progress=progress)
+        return status, data, raw
+
     def process_once(self, service_key, target, progress=None):
         try:
             return self._process_once(service_key, target, progress)
@@ -477,7 +555,7 @@ class SiteClient:
         display = f"@{target}" if mode == "username" else target
 
         progress(f"Đang tìm kiếm {display}...")
-        status, data, raw = self._api(
+        status, data, raw = self._api_hard(
             "/api/search",
             {"input": target, "type": search_type, "tool": tool},
             progress=progress,
@@ -516,7 +594,7 @@ class SiteClient:
             payload["aweme_id"] = str(data["aweme_id"])
 
         progress(f"Đã tìm thấy {display}, đang gửi yêu cầu buff...")
-        status, done, raw = self._api("/api/process", payload, progress=progress)
+        status, done, raw = self._api_hard("/api/process", payload, progress=progress)
 
         if status == 200 and isinstance(done, dict) and done.get("status") == "success":
             delivery = done.get("delivery") or {}
