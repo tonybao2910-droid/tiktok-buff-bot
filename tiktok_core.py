@@ -1,0 +1,534 @@
+import os
+import sys
+import re
+import time
+import queue
+import threading
+from datetime import datetime, timezone
+
+chars = " ➤ [«/»] >>>"
+
+SITES = {
+    "Luồng 1": {
+        "followers": "https://tikfollowers.com/free-tiktok-followers",
+        "likes": "https://tikfollowers.com/free-tiktok-like",
+        "shares": "https://tikfollowers.com/free-tiktok-video-shares",
+        "views": "https://tikfollowers.com/free-tiktok-video-views",
+        "saves": "https://tikfollowers.com/free-tiktok-video-saves",
+    },
+    "Luồng 2": {
+        "followers": "https://tikfames.com/free-tiktok-fans",
+        "likes": "https://tikfames.com/free-tiktok-likes",
+        "shares": "https://tikfames.com/free-tiktok-video-shares",
+        "views": "https://tikfames.com/free-tiktok-video-views",
+        "saves": "https://tikfames.com/free-tiktok-favorites",
+    },
+}
+
+SERVICES = {
+    "followers": {
+        "label": "Followers", "mode": "username", "tool": "followers",
+        "search_type": "getUserDetails", "process_type": "followers",
+        "unit": "followers", "counter_title": "FOLLOWERS NHẬN ĐƯỢC",
+    },
+    "likes": {
+        "label": "Likes", "mode": "video", "tool": "likes",
+        "search_type": "videoDetails", "process_type": "like",
+        "unit": "likes", "counter_title": "LIKES NHẬN ĐƯỢC",
+    },
+    "shares": {
+        "label": "Shares", "mode": "video", "tool": "shares",
+        "search_type": "videoDetails", "process_type": "video_shares",
+        "unit": "shares", "counter_title": "SHARES NHẬN ĐƯỢC",
+    },
+    "views": {
+        "label": "Views", "mode": "video", "tool": "views",
+        "search_type": "videoDetails", "process_type": "video_views",
+        "unit": "views", "counter_title": "VIEWS NHẬN ĐƯỢC",
+    },
+    "saves": {
+        "label": "Saves", "mode": "video", "tool": "saves",
+        "search_type": "videoDetails", "process_type": "video_saves",
+        "unit": "saves", "counter_title": "SAVES NHẬN ĐƯỢC",
+    },
+}
+
+TOOL_SCOPE = "tools"
+
+try:
+    from playwright.sync_api import sync_playwright
+    PW_IMPORT_ERROR = None
+except Exception as exc:
+    sync_playwright = None
+    PW_IMPORT_ERROR = exc
+
+
+class StopRequested(Exception):
+    pass
+
+
+class RateLimited(Exception):
+    def __init__(self, wait=900, detail="HTTP 429"):
+        super().__init__(detail)
+        self.wait = max(60, min(7200, int(wait)))
+        self.detail = detail
+
+
+# Shared across both flow workers: the sites rate-limit by IP.
+RATE_STATE = {"until": 0.0, "last_token": 0.0}
+RATE_LOCK = threading.Lock()
+TOKEN_MIN_GAP = 15.0
+
+CHROME_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--mute-audio",
+    "--disable-extensions",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-translate",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-client-side-phishing-detection",
+    "--disable-features=Translate,BackForwardCache,AcceptCHFrame,"
+    "MediaRouter,OptimizationHints,InterestFeedContentSuggestions,"
+    "CalculateNativeWinOcclusion",
+    "--metrics-recording-only",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--renderer-process-limit=1",
+    "--js-flags=--max-old-space-size=128",
+    "--disk-cache-size=1",
+    "--media-cache-size=1",
+    "--aggressive-cache-discard",
+    "--blink-settings=imagesEnabled=false",
+    "--force-device-scale-factor=1",
+]
+
+BLOCK_RESOURCE_TYPES = {"image", "media", "font", "imageset"}
+BLOCK_HOST_TOKENS = (
+    "googlesyndication", "googletagmanager", "google-analytics",
+    "doubleclick.net", "fundingchoicesmessages", "googleadservices",
+    "pagead2.googlesyndication", "clarity.ms", "hotjar.com",
+    "facebook.net", "connect.facebook",
+)
+
+
+def parse_time_value(value):
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)) or (
+        isinstance(value, str) and value.strip().replace(".", "", 1).isdigit()
+    ):
+        try:
+            number = float(value)
+        except Exception:
+            return None
+        # Server may send: duration seconds, unix seconds, ms, or us.
+        if number < 100000:
+            return time.time() + number
+        if number > 1e14:
+            return number / 1e6
+        if number > 1e11:
+            return number / 1000.0
+        return number
+    try:
+        text = str(value).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            # Server timestamps without offset are local wall time.
+            dt = dt.astimezone()
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _ipv4_resolver_rule():
+    """Force buff sites onto IPv4; their IPv6 path answers HTTP 429."""
+    import socket
+    hosts = []
+    for urls in SITES.values():
+        for url in urls.values():
+            host = url.split("://", 1)[-1].split("/", 1)[0]
+            if host and host not in hosts:
+                hosts.append(host)
+    for host in ("www.tikfollowers.com", "www.tikfames.com"):
+        if host not in hosts:
+            hosts.append(host)
+    rules = []
+    for host in hosts:
+        try:
+            ips = sorted({
+                info[4][0] for info in socket.getaddrinfo(
+                    host, 443, socket.AF_INET, socket.SOCK_STREAM
+                )
+            })
+        except Exception:
+            ips = []
+        if ips:
+            rules.append(f"MAP {host} {ips[0]}")
+    return ", ".join(rules)
+
+
+class SiteClient:
+    """One Chromium page per flow, reused for every selected service."""
+
+    def __init__(self, stop_event, base_url):
+        self.stop_event = stop_event
+        self.base_url = base_url
+        self._pw = sync_playwright().start()
+        self.browser = None
+        self.context = None
+        self.page = None
+        try:
+            headless = os.environ.get("BOT_HEADLESS", "0") != "0"
+            launch_args = list(CHROME_ARGS)
+            resolver = _ipv4_resolver_rule()
+            if resolver:
+                launch_args.append("--host-resolver-rules=" + resolver)
+                launch_args.append("--disable-features=DnsOverHttps")
+            launch_kwargs = {"headless": headless, "args": launch_args}
+            chrome_path = (os.environ.get("BOT_CHROME_PATH") or "").strip()
+            channel = (os.environ.get("BOT_CHROME_CHANNEL") or "").strip()
+            if chrome_path:
+                launch_kwargs["executable_path"] = chrome_path
+            elif channel:
+                launch_kwargs["channel"] = channel
+            proxy = (os.environ.get("BOT_PROXY") or "").strip()
+            if proxy:
+                launch_kwargs["proxy"] = {"server": proxy}
+            self.browser = self._pw.chromium.launch(**launch_kwargs)
+            self.context = self.browser.new_context(
+                viewport={"width": 900, "height": 640},
+                locale="en-US",
+                device_scale_factor=1,
+                java_script_enabled=True,
+            )
+
+            block_types = (
+                BLOCK_RESOURCE_TYPES
+                if os.environ.get("BOT_BLOCK_IMAGES", "1") == "1"
+                else set()
+            )
+
+            def _route(route):
+                try:
+                    url = route.request.url.lower()
+                    if route.request.resource_type in block_types or any(
+                        token in url for token in BLOCK_HOST_TOKENS
+                    ):
+                        route.abort()
+                    else:
+                        route.continue_()
+                except Exception:
+                    pass
+
+            self.context.route("**/*", _route)
+            self.context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+            self.page = self.context.new_page()
+            self.page.goto(self.base_url, wait_until="domcontentloaded", timeout=60000)
+            self.page.wait_for_timeout(800)
+
+            if self.stop_event.is_set():
+                raise StopRequested()
+
+            self.page.evaluate(
+                """() => {
+                    if (!window.__tsScriptLoaded) {
+                        window.__tsScriptLoaded = true;
+                        const s = document.createElement('script');
+                        s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                        document.head.append(s);
+                    }
+                }"""
+            )
+            self.page.wait_for_function(
+                "() => window.turnstile && window.turnstile.render",
+                timeout=30000,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        for obj in (self.context, self.browser):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self.context = None
+        self.browser = None
+        self.page = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+
+    def _check_stop(self):
+        if self.stop_event.is_set():
+            raise StopRequested()
+
+    def _request_token(self):
+        self._check_stop()
+        # One token request at a time across every flow; site limits by IP.
+        with RATE_LOCK:
+            now = time.monotonic()
+            if now < RATE_STATE["until"]:
+                wait = int(RATE_STATE["until"] - now)
+                raise RateLimited(
+                    wait=max(60, wait),
+                    detail="Tạm nghỉ do bị giới hạn tần suất",
+                )
+            gap = TOKEN_MIN_GAP - (now - RATE_STATE["last_token"])
+        if gap > 0:
+            self.stop_event.wait(gap)
+            self._check_stop()
+        with RATE_LOCK:
+            RATE_STATE["last_token"] = time.monotonic()
+        try:
+            data = self._fetch_token()
+        except RateLimited as exc:
+            with RATE_LOCK:
+                RATE_STATE["until"] = time.monotonic() + exc.wait
+            raise
+        return data
+
+    def _fetch_token(self):
+        data = self.page.evaluate(
+            """async (scope) => {
+                const r = await fetch('/api/token?scope=' + encodeURIComponent(scope), {
+                    credentials: 'same-origin', cache: 'no-store'
+                });
+                const j = await r.json().catch(() => ({}));
+                return {ok: r.ok, status: r.status, token: j.token || null,
+                        retry: r.headers.get('Retry-After'),
+                        ra: r.headers.get('X-RateLimit-Reset'),
+                        hc: r.headers.get('X-Human-Check'), data: j};
+            }""",
+            TOOL_SCOPE,
+        )
+        if data.get("status") in (429, 403):
+            retry = data.get("retry") or data.get("ra")
+            try:
+                wait = float(retry) if retry else 900
+            except Exception:
+                wait = 900
+            if wait < 100000 and wait > 7200:
+                wait = 7200
+            raise RateLimited(
+                wait=wait,
+                detail=f"Không lấy được request token (HTTP {data.get('status')})",
+            )
+        if not data["ok"] or not data["token"]:
+            raise RuntimeError(f"Không lấy được request token (HTTP {data['status']})")
+        if not data["hc"]:
+            raise RuntimeError("Máy chủ không trả sitekey kiểm tra người dùng")
+        return data["token"], data["hc"]
+
+    def _solve_turnstile(self, sitekey):
+        self._check_stop()
+        self.page.evaluate(
+            """(sitekey) => {
+                const old = document.querySelector('#ts-widget');
+                if (old) old.remove();
+                document.body.insertAdjacentHTML(
+                    'beforeend',
+                    '<div id="ts-widget" style="position:fixed;bottom:10px;right:10px;z-index:99999"></div>'
+                );
+                window.__tsToken = null;
+                window.__tsError = null;
+                window.__tsWidget = window.turnstile.render('#ts-widget', {
+                    sitekey: sitekey,
+                    action: 'api',
+                    callback: (t) => { window.__tsToken = t; },
+                    'error-callback': (e) => { window.__tsError = String(e); },
+                    'expired-callback': () => { window.__tsToken = null; }
+                });
+            }""",
+            sitekey,
+        )
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            self._check_stop()
+            self.page.wait_for_timeout(500)
+            state = self.page.evaluate(
+                "() => ({token: window.__tsToken, error: window.__tsError})"
+            )
+            if state["token"]:
+                return state["token"]
+            if state["error"]:
+                raise RuntimeError(f"Kiểm tra Cloudflare thất bại: {state['error']}")
+        raise RuntimeError("Hết thời gian chờ xác minh Cloudflare Turnstile")
+
+    def _api(self, path, body, progress=None):
+        progress = progress or (lambda _msg: None)
+        progress("Đang lấy request token...")
+        request_token, sitekey = self._request_token()
+        progress("Đang xác minh Cloudflare Turnstile...")
+        human_token = self._solve_turnstile(sitekey)
+        progress("Đang gửi yêu cầu tới máy chủ...")
+        result = self.page.evaluate(
+            """async ({path, body, requestToken, humanToken}) => {
+                const r = await fetch(path, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'content-type': 'application/json',
+                        'x-requested-with': 'XMLHttpRequest',
+                        'X-Request-Token': requestToken,
+                        'X-Human-Check': humanToken
+                    },
+                    body: JSON.stringify(body)
+                });
+                const text = await r.text();
+                let data = null;
+                try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+                return {status: r.status, data: data, raw: text.slice(0, 1000),
+                        retry: r.headers.get('Retry-After')};
+            }""",
+            {
+                "path": path,
+                "body": body,
+                "requestToken": request_token,
+                "humanToken": human_token,
+            },
+        )
+        if result["status"] == 429:
+            try:
+                wait = float(result.get("retry") or 900)
+            except Exception:
+                wait = 900
+            exc = RateLimited(
+                wait=wait, detail="Máy chủ giới hạn tần suất (HTTP 429)"
+            )
+            with RATE_LOCK:
+                RATE_STATE["until"] = max(
+                    RATE_STATE["until"], time.monotonic() + exc.wait
+                )
+            raise exc
+        return result["status"], result["data"], result["raw"]
+
+    @staticmethod
+    def _error_text(status, data, raw):
+        if isinstance(data, dict):
+            msg = data.get("message") or data.get("code") or ""
+            code = data.get("code")
+            if code and code not in msg:
+                return f"HTTP {status} [{code}] {msg}".strip()
+            if msg:
+                return f"HTTP {status}: {msg}"
+        return f"HTTP {status}: {raw or 'không có phản hồi'}"
+
+    def process_once(self, service_key, target, progress=None):
+        try:
+            return self._process_once(service_key, target, progress)
+        except RateLimited as exc:
+            return {
+                "kind": "cooldown",
+                "wait": exc.wait,
+                "message": f"{exc.detail}; nghỉ {exc.wait}s để tránh bị chặn",
+            }
+
+    def _process_once(self, service_key, target, progress=None):
+        progress = progress or (lambda _msg: None)
+        info = SERVICES[service_key]
+        label = info["label"]
+        mode = info["mode"]
+        tool = info["tool"]
+        search_type = info["search_type"]
+        process_type = info["process_type"]
+        unit = info["unit"]
+        display = f"@{target}" if mode == "username" else target
+
+        progress(f"Đang tìm kiếm {display}...")
+        status, data, raw = self._api(
+            "/api/search",
+            {"input": target, "type": search_type, "tool": tool},
+            progress=progress,
+        )
+        required = "user_id" if mode == "username" else "aweme_id"
+        if (
+            status != 200
+            or not isinstance(data, dict)
+            or not data.get(required)
+        ):
+            noun = "tài khoản" if mode == "username" else "video"
+            code = data.get("code") if isinstance(data, dict) else None
+            not_found = (
+                (status == 200 and isinstance(data, dict) and not data.get(required))
+                or status in (400, 404)
+                or code in ("not_found", "invalid_input")
+            )
+            if not_found:
+                message = (
+                    f"Không tìm thấy {noun} {display} "
+                    f"({self._error_text(status, data, raw)})"
+                )
+            else:
+                message = (
+                    f"Lỗi {label} cho {display}: "
+                    f"{self._error_text(status, data, raw)}"
+                )
+            return {"kind": "error", "message": message}
+
+        payload = {"type": process_type}
+        if data.get("username"):
+            payload["username"] = str(data["username"])
+        if data.get("user_id"):
+            payload["user_id"] = str(data["user_id"])
+        if data.get("aweme_id"):
+            payload["aweme_id"] = str(data["aweme_id"])
+
+        progress(f"Đã tìm thấy {display}, đang gửi yêu cầu buff...")
+        status, done, raw = self._api("/api/process", payload, progress=progress)
+
+        if status == 200 and isinstance(done, dict) and done.get("status") == "success":
+            delivery = done.get("delivery") or {}
+            server_target = delivery.get("target") or ""
+            if mode == "username":
+                default_target = f"@{data.get('username') or target}"
+                final_target = (
+                    server_target
+                    if server_target.startswith("@") and len(server_target) > 1
+                    else default_target
+                )
+            else:
+                final_target = display
+            return {
+                "kind": "success",
+                "target": final_target,
+                "amount": delivery.get("amount"),
+                "unit": delivery.get("unit") or unit,
+                "next_at": parse_time_value(done.get("next_at")),
+            }
+
+        code = done.get("code") if isinstance(done, dict) else None
+        if status == 429 or code == "cooldown":
+            retry_at = parse_time_value(done.get("retry_at")) if isinstance(done, dict) else None
+            if retry_at is None and isinstance(done, dict):
+                retry_at = parse_time_value(done.get("next_at"))
+            wait = max(1, int(retry_at - time.time())) if retry_at else 900
+            daily = done.get("daily_limit") if isinstance(done, dict) else None
+            if daily is not None and retry_at is None:
+                wait = 3600
+            return {
+                "kind": "cooldown",
+                "wait": min(wait, 3600),
+                "message": self._error_text(status, done, raw),
+            }
+
+        return {
+            "kind": "error",
+            "message": f"Lỗi cho {display}: "
+                       f"{self._error_text(status, done, raw)}",
+        }
+
