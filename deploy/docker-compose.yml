@@ -1,0 +1,16 @@
+services:
+  buffbot:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: tiktok_buff_bot
+    restart: unless-stopped
+    env_file:
+      - ../token.env        # BOT_TOKEN=...
+    environment:
+      - BOT_HEADLESS=1
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./data:/app/data    # giữ state.json (số lượt) khi rebuild
+    mem_limit: 1500m
+    cpus: 1.5
